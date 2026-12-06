@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+工作区文件浏览器 —— 后端服务（安全加固版）
+
+功能：浏览 /workspace、下载/在线打开、磁盘空间、新建/删除/重命名目录文件、
+小文件单请求上传、大文件分片上传 + 断点续传 + 暂停/继续/放弃。
+
+应用层认证（auth.py）：
+  - 未登录访问 "/" 只返回极简登录页，不含任何文件浏览器功能代码/JS/CSS。
+  - 管理接口全部需要登录会话；文件直连 /api/file 免登录（便于分享）。
+  - 连续输错 4 次锁定来源 IP 24 小时；全局失败滑窗防轮换 IP 爆破。
+  - 平台 sharecode 由网关处理，本服务不参与、也不回显。
+
+环境变量：PORT（默认8080）、ROOT（默认/workspace）、AUTH_DATA_DIR。
+"""
+import os
+import shutil
+import datetime
+import time
+import re
+import socket
+import ipaddress
+import threading
+import uuid
+import json
+import urllib.parse
+import urllib.request
+import http.client
+import ssl
+from functools import wraps
+
+from flask import Flask, request, jsonify, send_file, abort, make_response
+
+import auth
+
+app = Flask(__name__)
+
+ROOT = os.path.realpath(os.environ.get("ROOT", "/workspace"))
+PORT = int(os.environ.get("PORT", "8080"))
+# X-Accel-Redirect 模式：由前置 nginx 通过 internal location 直接发送文件，
+# 本服务只做路径校验并返回内部跳转头，文件字节不经过 Python（高并发优化）。
+# 平台直连部署不设置该变量，保持原 send_file 行为。
+XACCEL_MODE = os.environ.get("FB_XACCEL", "0") == "1"
+XACCEL_PREFIX = "/__xaccel__/"
+APP_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+TPL = os.path.join(APP_DIR, "templates")
+
+auth.ensure_password()
+
+
+# 受保护路径：应用自身源码、隐藏目录、认证数据 —— 免密文件接口绝不能触碰。
+PROTECTED_DIRS = [APP_DIR]
+
+
+def _is_protected(target):
+    abs_t = os.path.realpath(target)
+    for d in PROTECTED_DIRS:
+        d = os.path.realpath(d)
+        if abs_t == d or abs_t.startswith(d + os.sep):
+            return True
+    # 相对 ROOT 的每一级，只要任一段是隐藏名（.cloudstudio / .codebuddy / .git 等）
+    rel = os.path.relpath(abs_t, ROOT)
+    for seg in rel.replace("\\", "/").split("/"):
+        if seg.startswith(".") and seg not in (".", ".."):
+            return True
+    return False
+
+
+# ---------- 工具 ----------
+def safe_path(rel):
+    rel = rel or ""
+    rel = rel.replace("\\", "/").lstrip("/")
+    target = os.path.realpath(os.path.join(ROOT, rel))
+    if target != ROOT and not target.startswith(ROOT + os.sep):
+        raise ValueError("非法路径：超出可浏览范围")
+    return target
+
+
+def public_safe_path(rel):
+    """免密文件接口专用：在 safe_path 基础上再拦截应用源码与隐藏路径。"""
+    target = safe_path(rel)
+    if _is_protected(target):
+        raise ValueError("该资源不可访问")
+    return target
+
+
+def safe_name(name):
+    name = (name or "").strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError("非法名称")
+    return name
+
+
+def upload_dir(rel, create=False):
+    """上传接口专用目录解析：拒绝隐藏/受保护目录，可选自动创建多级目录。"""
+    d = safe_path(rel)
+    if _is_protected(d):
+        raise ValueError("该目录不可访问")
+    if create:
+        os.makedirs(d, exist_ok=True)
+    return d
+
+
+def ts(st_mtime):
+    try:
+        return datetime.datetime.fromtimestamp(st_mtime).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def ok(**kw):
+    kw["ok"] = True
+    return jsonify(kw)
+
+
+def err(msg, code=200):
+    return jsonify({"ok": False, "error": str(msg)}), code
+
+
+def nocache(resp):
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    # 页面为完全静态的可信文件，无用户内容注入，允许内联脚本/样式；
+    # 关键是禁止外部脚本加载、对象插件与 framing，阻断外带数据。
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    )
+    return resp
+
+
+@app.after_request
+def _sec_headers(resp):
+    # 所有响应统一附加基础安全头；动态页面额外禁缓存
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path == "/" or request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
+
+
+def require_auth(fn):
+    """管理接口鉴权：未登录返回 401。"""
+    @wraps(fn)
+    def wrapper(*a, **kw):
+        if not auth.valid_session(request):
+            return jsonify({"ok": False, "error": "未登录", "need_login": True}), 401
+        return fn(*a, **kw)
+    return wrapper
+
+
+# ================= 认证接口 =================
+@app.route("/api/auth/state")
+def api_auth_state():
+    return nocache(jsonify({"ok": True, **auth.state(request)}))
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def api_auth_login():
+    # 全局失败滑窗：轮换 IP 也无法高速爆破，施加递增延迟
+    delay = auth.brute_penalty()
+    if delay > 0:
+        time.sleep(delay)
+    body = request.get_json(silent=True) or {}
+    pwd = body.get("password", "")
+    success, info = auth.login(request, pwd)
+    if success:
+        resp = jsonify({"ok": True})
+        resp.set_cookie(auth.COOKIE, info["token"], max_age=auth.SESSION_TTL,
+                        httponly=True, samesite="Lax", secure=False, path="/")
+        return nocache(resp)
+    payload = {"ok": False, "error": "密码错误"}
+    if info.get("locked"):
+        payload["locked"] = True
+        payload["remaining"] = info.get("remaining", 0)
+        payload["error"] = "连续输错 %d 次，来源 IP 已锁定 24 小时" % auth.MAX_FAILS
+    elif "attempts_left" in info:
+        payload["attempts_left"] = info["attempts_left"]
+        payload["error"] = "密码错误，还可尝试 %d 次" % info["attempts_left"]
+    return nocache(jsonify(payload))
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def api_auth_logout():
+    auth.logout(request)
+    resp = jsonify({"ok": True})
+    resp.delete_cookie(auth.COOKIE, path="/")
+    return nocache(resp)
+
+
+@app.route("/api/auth/change_password", methods=["POST"])
+@require_auth
+def api_auth_change_password():
+    body = request.get_json(silent=True) or {}
+    success, msg = auth.change_password(request, body.get("old", ""), body.get("new", ""))
+    return ok(message=msg) if success else err(msg)
+
+
+# ================= 文件管理接口（需登录） =================
+@app.route("/api/list")
+@require_auth
+def api_list():
+    rel = request.args.get("path", "")
+    try:
+        d = safe_path(rel)
+    except ValueError as e:
+        return err(e)
+    if not os.path.isdir(d):
+        return err("目录不存在")
+    items = []
+    for name in os.listdir(d):
+        full = os.path.join(d, name)
+        if _is_protected(full):
+            continue
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        is_dir = os.path.isdir(full)
+        rel_path = os.path.relpath(full, ROOT).replace(os.sep, "/")
+        if rel_path == ".":
+            rel_path = ""
+        items.append({
+            "name": name, "path": rel_path, "type": "dir" if is_dir else "file",
+            "size": 0 if is_dir else st.st_size, "mtime": ts(st.st_mtime),
+        })
+    items.sort(key=lambda x: (x["type"] != "dir", x["name"].lower()))
+    display = "" if rel == "" else rel.replace("\\", "/").lstrip("/")
+    return ok(path=display, items=items)
+
+
+# ---------- 文件直连（免登录，可公开分享） ----------
+def _is_active_content(ctype):
+    """是否为可在浏览器同源上下文执行脚本的主动内容类型。"""
+    c = (ctype or "").lower()
+    return any(c.startswith(x) for x in (
+        "text/html", "image/svg+xml", "application/xhtml+xml",
+        "text/xml", "application/xml", "text/javascript", "application/javascript"))
+
+
+def _xaccel_resp(f, dl):
+    """生成 X-Accel-Redirect 响应：路径按字节逐段 URL 编码，交给前置 nginx 发送。
+
+    缓存绕过：nginx internal location 必须精确匹配本服务返回的内部 URI，
+    因此把已经 realpath 校验过的绝对路径转换成相对于 ROOT 的安全路径再编码，
+    任何含 ../ 或越界的路径都已被 public_safe_path 拒绝，不会到达这里。
+    """
+    rel = os.path.relpath(f, ROOT).replace(os.sep, "/")
+    # 逐段编码，保留 / 作为路径分隔；避免 %2F 被 nginx 二次解码产生歧义
+    enc = "/".join(urllib.parse.quote(seg, safe="") for seg in rel.split("/"))
+    resp = make_response("")
+    resp.headers["X-Accel-Redirect"] = XACCEL_PREFIX + enc
+    # nginx 会沿用本响应的 Content-Type；按扩展名推断，保证视频/图片可正确内联播放
+    import mimetypes
+    ctype = mimetypes.guess_type(f)[0] or "application/octet-stream"
+    resp.headers["Content-Type"] = ctype
+    resp.headers["Accept-Ranges"] = "bytes"
+    # M1：主动内容强制下载为附件并加沙箱，杜绝同源脚本借用 Cookie 调用管理 API
+    active = _is_active_content(ctype)
+    if dl or active:
+        resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % (
+            urllib.parse.quote(os.path.basename(f)))
+    if active:
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
+
+
+@app.route("/api/file")
+def api_file():
+    rel = request.args.get("path", "")
+    dl = request.args.get("dl", "")
+    try:
+        f = public_safe_path(rel)
+    except ValueError as e:
+        abort(404)
+    if not os.path.isfile(f) or _is_protected(f):
+        abort(404)
+    if XACCEL_MODE:
+        return _xaccel_resp(f, dl)
+    resp = send_file(f, as_attachment=bool(dl), download_name=os.path.basename(f), conditional=True)
+    if _is_active_content(resp.headers.get("Content-Type", "")):
+        resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % (
+            urllib.parse.quote(os.path.basename(f)))
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
+
+
+@app.route("/<path:rel>")
+def public_direct(rel):
+    """静态风格文件直链：/<目录>/<文件>，等价于 /api/file?path=<rel>。
+
+    免登录（便于分享）。平台版没有前置 nginx，由本路由经 public_safe_path()
+    完整校验后 send_file——ROOT 含源码与隐藏目录，校验不可省略。
+    单文件版中 nginx 的静态 location 会先命中并直接发送文件，本路由仅作兜底兼容。
+    """
+    try:
+        f = public_safe_path(rel)
+    except ValueError:
+        abort(404)
+    if not os.path.isfile(f) or _is_protected(f):
+        abort(404)
+    dl = request.args.get("dl", "")
+    resp = send_file(f, as_attachment=bool(dl), download_name=os.path.basename(f), conditional=True)
+    if _is_active_content(resp.headers.get("Content-Type", "")):
+        resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % (
+            urllib.parse.quote(os.path.basename(f)))
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
+
+
+@app.route("/api/disk")
+@require_auth
+def api_disk():
+    try:
+        usage = shutil.disk_usage(ROOT)
+    except Exception as e:
+        return err(e)
+    return ok(total=usage.total, used=usage.used, free=usage.free)
+
+
+# ---------- 机器信息（需登录，读 /proc 标准库实现，无第三方依赖） ----------
+PROCESS_START_TS = time.time()   # 本程序启动时间基准（模块加载时）
+_CPU_SAMPLE = {"idle": 0, "total": 0, "ts": 0.0}
+_CPU_LOCK = threading.Lock()
+_NET_SAMPLE = {"rx": 0, "tx": 0, "ts": 0.0}
+_NET_LOCK = threading.Lock()
+
+
+def _read_net_bytes():
+    """读取所有网卡（排除 lo）累计收/发字节数。"""
+    rx = tx = 0
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            if name == "lo":       # 排除回环，只看真实网络流量
+                continue
+            fields = rest.split()
+            if len(fields) < 16:
+                continue
+            rx += int(fields[0])   # receive bytes
+            tx += int(fields[8])   # transmit bytes
+    return rx, tx
+
+
+def _net_rates():
+    """基于两次采样的差值计算实时收/发速度（字节/秒）；首次返回 0。"""
+    rx, tx = _read_net_bytes()
+    now = time.time()
+    with _NET_LOCK:
+        prev = dict(_NET_SAMPLE)
+        _NET_SAMPLE.update(rx=rx, tx=tx, ts=now)
+    if prev["ts"]:
+        dt = now - prev["ts"]
+        if dt > 0:
+            down = max(0.0, (rx - prev["rx"]) / dt)
+            up = max(0.0, (tx - prev["tx"]) / dt)
+            return round(down, 1), round(up, 1), rx, tx
+    return 0.0, 0.0, rx, tx
+
+
+def _read_cpu_line():
+    """返回 (idle, total) 的 CPU 累计节拍。"""
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        parts = f.readline().split()[1:]
+    vals = [int(x) for x in parts[:8]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)   # idle + iowait
+    return idle, sum(vals)
+
+
+def _cpu_percent():
+    """基于两次调用间的差值计算使用率；首次调用返回 0。"""
+    idle, total = _read_cpu_line()
+    now = time.time()
+    with _CPU_LOCK:
+        prev = dict(_CPU_SAMPLE)
+        _CPU_SAMPLE.update(idle=idle, total=total, ts=now)
+    if prev["ts"] and total > prev["total"]:
+        dt = total - prev["total"]
+        di = idle - prev["idle"]
+        return max(0.0, min(100.0, (1.0 - di / dt) * 100.0))
+    return 0.0
+
+
+def _meminfo():
+    vals = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            k, _, rest = line.partition(":")
+            vals[k] = int(rest.split()[0]) * 1024  # kB -> bytes
+    total = vals.get("MemTotal", 0)
+    avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+    used = max(0, total - avail)
+    return total, used, avail
+
+
+def _cpu_model():
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _uptime_seconds():
+    with open("/proc/uptime", "r", encoding="utf-8") as f:
+        return float(f.read().split()[0])
+
+
+def _proc_threads():
+    """本进程线程数 + 系统进程数。"""
+    threads = threading.active_count()
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Threads:"):
+                    threads = int(line.split()[1])
+                    break
+    except Exception:
+        pass
+    procs = 0
+    try:
+        procs = len([n for n in os.listdir("/proc") if n.isdigit()])
+    except Exception:
+        pass
+    return threads, procs
+
+
+def _fmt_uptime(sec):
+    sec = int(sec)
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return "%d天 %d小时 %d分" % (d, h, m)
+    if h:
+        return "%d小时 %d分 %d秒" % (h, m, s)
+    return "%d分 %d秒" % (m, s)
+
+
+def _boot_time_ts():
+    """系统开机时间（Unix 时间戳）。"""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("btime"):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    # 回退：用当前时间减运行秒数
+    return time.time() - _uptime_seconds()
+
+
+def _fmt_datetime(ts):
+    """把 Unix 时间戳格式化为本地可读时间。"""
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _proc_start_ts():
+    """本程序启动时间（Unix 时间戳）：由 /proc/self/stat 的 starttime + btime 得出。"""
+    try:
+        hz = os.sysconf("SC_CLK_TCK") or 100
+        # comm 字段可能含空格，用 rfind 定位其右括号后的部分
+        with open("/proc/self/stat", "r", encoding="utf-8") as f:
+            raw = f.read()
+        tail = raw[raw.rfind(")") + 2:].split()
+        ticks_since_boot = int(tail[19])  # tail[0]=state(field3)，故 field22 索引为 19
+        return _boot_time_ts() + ticks_since_boot / float(hz)
+    except Exception:
+        return PROCESS_START_TS
+
+
+def _proc_rss():
+    """本进程常驻内存 RSS（字节）。"""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 0
+
+
+@app.route("/api/system_info")
+@require_auth
+def api_system_info():
+    try:
+        cpu_pct = round(_cpu_percent(), 1)
+        cpu_cores = os.cpu_count() or 0
+        mem_total, mem_used, mem_avail = _meminfo()
+        usage = shutil.disk_usage(ROOT)
+        load1, load5, load15 = os.getloadavg()
+        uptime = _uptime_seconds()
+        boot_ts = _boot_time_ts()
+        threads, procs = _proc_threads()
+        pstart = _proc_start_ts()
+        proc_up = max(0.0, time.time() - pstart)
+        return ok(
+            cpu_percent=cpu_pct, cpu_cores=cpu_cores, cpu_model=_cpu_model(),
+            mem_total=mem_total, mem_used=mem_used, mem_free=mem_avail,
+            disk_total=usage.total, disk_used=usage.used, disk_free=usage.free,
+            load1=round(load1, 2), load5=round(load5, 2), load15=round(load15, 2),
+            uptime_seconds=int(uptime), uptime_text=_fmt_uptime(uptime),
+            boot_time=_fmt_datetime(boot_ts), boot_ts=int(boot_ts),
+            threads=threads, processes=procs,
+            proc_start=_fmt_datetime(pstart), proc_ts=int(pstart),
+            proc_uptime_seconds=int(proc_up), proc_uptime_text=_fmt_uptime(proc_up),
+            proc_rss=_proc_rss(),
+            hostname=socket.gethostname(),
+        )
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/network_info")
+@require_auth
+def api_network_info():
+    """网络流量单独接口：前端每秒调用一次，基于相邻两次采样得到每秒速率。"""
+    try:
+        net_down, net_up, net_rx_total, net_tx_total = _net_rates()
+        return ok(net_down=net_down, net_up=net_up,
+                  net_rx_total=net_rx_total, net_tx_total=net_tx_total)
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/mkdir", methods=["POST"])
+@require_auth
+def api_mkdir():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        d = safe_path(rel)
+        nm = safe_name(name)
+        # H1：拒绝在受保护/隐藏目录内创建
+        if _is_protected(d):
+            raise ValueError("该资源不可访问")
+    except ValueError as e:
+        return err(e)
+    target = os.path.join(d, nm)
+    # 拒绝把新目录命名为隐藏项（避免绕过列表过滤后再被直链访问）
+    if _is_protected(target):
+        return err("该资源不可访问")
+    if os.path.exists(target):
+        return err("同名文件/目录已存在")
+    try:
+        os.mkdir(target)
+        return ok(name=nm)
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/mkdirs", methods=["POST"])
+@require_auth
+def api_mkdirs():
+    """上传前的目录准备：已存在则跳过，不存在则递归创建；任一失败即整体报错。"""
+    body = request.get_json(silent=True) or {}
+    paths = body.get("paths", [])
+    if not isinstance(paths, list) or not paths:
+        return err("paths 必须是非空数组")
+    # 阶段一：全部校验（不产生任何副作用），任一失败即整体报错
+    resolved, failed = [], []
+    for rel in paths:
+        rel = str(rel)
+        try:
+            d = upload_dir(rel)  # 只解析与校验，不创建
+            if os.path.exists(d) and not os.path.isdir(d):
+                raise ValueError("目标已存在但不是目录")
+            resolved.append((rel, d))
+        except (ValueError, OSError) as e:
+            failed.append({"path": rel, "error": str(e)})
+    if failed:
+        return jsonify({"ok": False,
+                        "error": "目标目录准备失败：" + failed[0]["error"],
+                        "failed": failed})
+    # 阶段二：全部合法后再创建
+    prepared = []
+    for rel, d in resolved:
+        try:
+            os.makedirs(d, exist_ok=True)
+            if not os.path.isdir(d):
+                raise ValueError("目标不是目录")
+            prepared.append(os.path.relpath(d, ROOT).replace(os.sep, "/"))
+        except (ValueError, OSError) as e:
+            return jsonify({"ok": False,
+                            "error": "目标目录创建失败：" + str(e),
+                            "failed": [{"path": rel, "error": str(e)}]})
+    return ok(prepared=prepared)
+
+
+@app.route("/api/delete", methods=["POST"])
+@require_auth
+def api_delete():
+    rel = request.args.get("path", "")
+    try:
+        f = safe_path(rel)
+        # H1：绝不允许删除应用源码/隐藏路径
+        if _is_protected(f):
+            raise ValueError("该资源不可访问")
+    except ValueError as e:
+        return err(e)
+    if f == ROOT:
+        return err("不能删除根目录")
+    if not os.path.isfile(f):
+        return err("文件不存在或不是普通文件")
+    try:
+        os.remove(f)
+        return ok()
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/rmdir", methods=["POST"])
+@require_auth
+def api_rmdir():
+    rel = request.args.get("path", "")
+    try:
+        d = safe_path(rel)
+        # H1：绝不允许删除应用源码/隐藏目录
+        if _is_protected(d):
+            raise ValueError("该资源不可访问")
+    except ValueError as e:
+        return err(e)
+    if d == ROOT:
+        return err("不能删除根目录")
+    if not os.path.isdir(d):
+        return err("目录不存在")
+    try:
+        shutil.rmtree(d)
+        return ok()
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/rename", methods=["POST"])
+@require_auth
+def api_rename():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        src = safe_path(rel)
+        nm = safe_name(name)
+        # H1：拒绝重命名应用源码/隐藏路径（源与目标都要校验）
+        if _is_protected(src):
+            raise ValueError("该资源不可访问")
+    except ValueError as e:
+        return err(e)
+    if src == ROOT:
+        return err("不能重命名根目录")
+    if not os.path.exists(src):
+        return err("原文件/目录不存在")
+    parent = os.path.dirname(src)
+    dst = os.path.join(parent, nm)
+    if _is_protected(dst):
+        return err("该资源不可访问")
+    if os.path.exists(dst):
+        return err("同名文件/目录已存在")
+    try:
+        os.rename(src, dst)
+        return ok(name=nm, path=os.path.relpath(dst, ROOT).replace(os.sep, "/"))
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/dirtree", methods=["GET"])
+@require_auth
+def api_dirtree():
+    """返回可用于“移动到”的目录相对路径列表（隐藏/受保护目录过滤，限深限量）。"""
+    result, queue = [], [("", 0)]
+    while queue and len(result) < 500:
+        rel, depth = queue.pop(0)
+        try:
+            d = safe_path(rel)
+        except ValueError:
+            continue
+        if _is_protected(d) or not os.path.isdir(d):
+            continue
+        result.append(rel)
+        if depth >= 6:
+            continue
+        try:
+            entries = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            # 不跟随符号链接，避免把链接指向的目录（可能越界）纳入候选
+            if e.is_dir(follow_symlinks=False) and not e.name.startswith("."):
+                child = (rel + "/" + e.name) if rel else e.name
+                queue.append((child, depth + 1))
+    return ok(dirs=result)
+
+
+@app.route("/api/move", methods=["POST"])
+@require_auth
+def api_move():
+    """批量移动文件/目录到指定目录。阶段一全部校验通过后才执行，避免非法项导致半途移动。"""
+    body = request.get_json(silent=True) or {}
+    sources = body.get("sources", [])
+    dest_rel = str(body.get("dest", "") or "")
+    if not isinstance(sources, list) or not sources:
+        return err("sources 必须是非空数组")
+    if len(sources) > 200:
+        return err("一次最多移动 200 项")
+
+    # 目标目录必须已存在，且非隐藏/受保护（不自动创建，避免任意写入）
+    try:
+        dest = upload_dir(dest_rel)
+        if not os.path.isdir(dest):
+            raise ValueError("目标目录不存在或不是目录")
+    except (ValueError, OSError) as e:
+        return err("目标目录不可用：" + str(e))
+
+    # 阶段一：只校验、不产生任何副作用（先去重，避免重复项造成半成功）
+    resolved, seen, dedup = [], [], set()
+    for raw in sources:
+        rel = str(raw)
+        norm = os.path.normpath(rel.replace("\\", "/")).lstrip("/")
+        if norm in dedup:
+            continue
+        dedup.add(norm)
+        try:
+            src = safe_path(rel)
+        except ValueError as e:
+            return err("源路径非法：" + str(e))
+        if src == ROOT:
+            return err("不能移动根目录")
+        if _is_protected(src):
+            return err("该资源不可访问")
+        if not os.path.lexists(src):
+            return err("源不存在：" + rel)
+        is_dir = os.path.isdir(src)
+        # 禁止把目录移动到它自己或它的子目录内（形成自包含循环）
+        if is_dir and (dest == src or dest.startswith(src + os.sep)):
+            return err("不能把目录移动到它自己或它的子目录内")
+        # 源之间不能互为父子，否则先移动父项会让子项路径失效
+        for prev in seen:
+            if src.startswith(prev + os.sep) or prev.startswith(src + os.sep):
+                return err("不能同时移动互为父子关系的项目，请分批操作")
+        seen.append(src)
+        target = os.path.join(dest, os.path.basename(src))
+        if _is_protected(target) or os.path.lexists(target):
+            return err("目标位置已存在同名项：" + os.path.basename(src))
+        resolved.append((rel, src, target))
+
+    # 阶段二：逐项移动，记录成功/失败
+    moved, failed = [], []
+    for rel, src, target in resolved:
+        try:
+            if os.path.lexists(target):  # 执行前再查一次，缩小竞态窗口
+                raise ValueError("目标位置已存在同名项")
+            shutil.move(src, target)
+            moved.append({"from": rel,
+                          "to": os.path.relpath(target, ROOT).replace(os.sep, "/")})
+        except (OSError, ValueError) as e:
+            failed.append({"from": rel, "error": str(e)})
+    if failed:
+        return jsonify({"ok": False, "error": "部分项目移动失败",
+                        "moved": moved, "failed": failed})
+    return jsonify({"ok": True, "moved": moved, "failed": []})
+
+
+@app.route("/api/upload", methods=["POST"])
+@require_auth
+def api_upload():
+    rel = request.args.get("path", "")
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return err("没有选择文件")
+    try:
+        d = upload_dir(rel, create=True)
+        nm = safe_name(f.filename)
+    except (ValueError, OSError) as e:
+        return err(e)
+    target = os.path.join(d, nm)
+    # L1：与远程下载一致，绝不静默覆盖同名文件
+    if os.path.exists(target):
+        return err("同名文件已存在，已拒绝覆盖")
+    try:
+        f.save(target)
+        return ok(name=nm, size=os.path.getsize(target))
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/upload_status", methods=["POST"])
+@require_auth
+def api_upload_status():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        d = upload_dir(rel)
+        nm = safe_name(name)
+    except (ValueError, OSError) as e:
+        return err(e)
+    part = os.path.join(d, nm + ".part")
+    uploaded = os.path.getsize(part) if os.path.isfile(part) else 0
+    return ok(uploaded=uploaded)
+
+
+@app.route("/api/upload_chunk", methods=["POST"])
+@require_auth
+def api_upload_chunk():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        offset = int(request.args.get("offset", "0"))
+    except ValueError:
+        return err("offset 非法")
+    if offset < 0:
+        return err("offset 非法")
+    chunk = request.files.get("file")
+    if not chunk:
+        return err("没有分片数据")
+    try:
+        d = upload_dir(rel, create=True)
+        nm = safe_name(name)
+    except (ValueError, OSError) as e:
+        return err(e)
+    part = os.path.join(d, nm + ".part")
+    data = chunk.read()
+    try:
+        mode = "r+b" if os.path.exists(part) else "w+b"
+        with open(part, mode) as fp:
+            fp.seek(offset)
+            fp.write(data)
+        return ok(uploaded=os.path.getsize(part))
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/upload_merge", methods=["POST"])
+@require_auth
+def api_upload_merge():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        size = int(request.args.get("size", "0"))
+    except ValueError:
+        size = 0
+    try:
+        d = upload_dir(rel)
+        nm = safe_name(name)
+    except (ValueError, OSError) as e:
+        return err(e)
+    part = os.path.join(d, nm + ".part")
+    final = os.path.join(d, nm)
+    if not os.path.isfile(part):
+        return err("分片文件不存在")
+    # L1：拒绝覆盖已存在的同名文件
+    if os.path.exists(final):
+        return err("同名文件已存在，已拒绝覆盖")
+    actual = os.path.getsize(part)
+    # L2：严格校验分片总长度，既防截断也防超出预期写入
+    if size and actual != size:
+        return err("分片大小不匹配（实际 %d / 预期 %d）" % (actual, size))
+    try:
+        os.replace(part, final)
+        return ok(name=nm, size=os.path.getsize(final))
+    except Exception as e:
+        return err(e)
+
+
+@app.route("/api/upload_abort", methods=["POST"])
+@require_auth
+def api_upload_abort():
+    rel = request.args.get("path", "")
+    name = request.args.get("name", "")
+    try:
+        d = upload_dir(rel)
+        nm = safe_name(name)
+    except (ValueError, OSError) as e:
+        return err(e)
+    part = os.path.join(d, nm + ".part")
+    try:
+        if os.path.isfile(part):
+            os.remove(part)
+        return ok()
+    except Exception as e:
+        return err(e)
+
+
+# ================= 远程下载（需登录，含 SSRF 防护） =================
+# 运行时可调整参数：默认 2GB / 60 秒；登录后可在页面实时修改，持久化到认证数据目录。
+REMOTE_CFG_FILE = os.path.join(auth.DATA_DIR, "remote_config.json")
+REMOTE_CFG_LOCK = threading.Lock()
+REMOTE_DEFAULTS = {"max_mb": 2048, "timeout": 60}   # max_mb: 单文件上限(MB)，timeout: 网络超时(秒)
+REMOTE_LIMITS = {"max_mb_min": 1, "max_mb_max": 1024 * 1024,   # 上限 1PB(MB)，实质不设限
+                "timeout_min": 1, "timeout_max": 86400}        # 超时 1 秒 ~ 24 小时
+_remote_cfg = dict(REMOTE_DEFAULTS)
+
+
+def _load_remote_config():
+    """启动时读取已保存的下载参数；非法值回退默认。"""
+    global _remote_cfg
+    try:
+        with open(REMOTE_CFG_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        mb = int(d.get("max_mb", REMOTE_DEFAULTS["max_mb"]))
+        to = int(d.get("timeout", REMOTE_DEFAULTS["timeout"]))
+        if (REMOTE_LIMITS["max_mb_min"] <= mb <= REMOTE_LIMITS["max_mb_max"]
+                and REMOTE_LIMITS["timeout_min"] <= to <= REMOTE_LIMITS["timeout_max"]):
+            _remote_cfg = {"max_mb": mb, "timeout": to}
+    except Exception:
+        pass
+
+
+def _save_remote_config(mb, to):
+    """校验并持久化下载参数，立即更新内存配置（对新任务实时生效）。"""
+    global _remote_cfg
+    if not (REMOTE_LIMITS["max_mb_min"] <= mb <= REMOTE_LIMITS["max_mb_max"]):
+        raise ValueError("大小上限须在 %d ~ %d MB 之间" %
+                         (REMOTE_LIMITS["max_mb_min"], REMOTE_LIMITS["max_mb_max"]))
+    if not (REMOTE_LIMITS["timeout_min"] <= to <= REMOTE_LIMITS["timeout_max"]):
+        raise ValueError("超时须在 %d ~ %d 秒之间" %
+                         (REMOTE_LIMITS["timeout_min"], REMOTE_LIMITS["timeout_max"]))
+    new = {"max_mb": mb, "timeout": to}
+    try:
+        tmp = REMOTE_CFG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(new, f)
+        os.replace(tmp, REMOTE_CFG_FILE)
+    except Exception:
+        pass  # 持久化失败不影响本次运行生效
+    _remote_cfg = new
+    return dict(new)
+
+
+def _remote_cfg_snapshot():
+    with REMOTE_CFG_LOCK:
+        return dict(_remote_cfg)
+
+
+_load_remote_config()
+
+DL_TASKS = {}                                # task_id -> 进度状态
+DL_LOCK = threading.Lock()
+
+
+def _is_public_ip(ipstr):
+    try:
+        ip = ipaddress.ip_address(ipstr)
+        return (ip.is_global and not ip.is_loopback and not ip.is_link_local
+                and not ip.is_private and not ip.is_reserved and not ip.is_multicast
+                and not ip.is_unspecified)
+    except Exception:
+        return False
+
+
+def _validate_remote_url(raw):
+    """校验远程 URL，返回 (url, host, port)。仅公网 http/https，防 SSRF。"""
+    if not raw or len(raw) > 2048:
+        raise ValueError("URL 为空或过长")
+    u = urllib.parse.urlparse(raw)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("仅支持 http / https 协议")
+    host = u.hostname
+    if not host:
+        raise ValueError("URL 缺少主机名")
+    # 禁止 userinfo（user:pass@host），防止混淆与凭据外带
+    if u.username or u.password:
+        raise ValueError("URL 不允许包含用户名/密码")
+    try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        raise ValueError("端口非法")
+    if not (1 <= port <= 65535):
+        raise ValueError("端口非法")
+    # 域名必须能解析，且所有解析结果都必须是公网 IP
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except Exception:
+        raise ValueError("域名解析失败")
+    ips = set()
+    for info in infos:
+        addr = info[4][0]
+        ips.add(addr)
+        if not _is_public_ip(addr):
+            raise ValueError("目标地址不属于公网，已拒绝")
+    if not ips:
+        raise ValueError("域名解析失败")
+    # 返回已解析的全部公网 IP，下载阶段直连这些 IP，杜绝 DNS 重绑定（TOCTOU）
+    return u.geturl(), host, port, u.path, sorted(ips)
+
+
+def _pinned_open(url, host, port, ips, timeout, depth=0):
+    """用校验阶段解析出的公网 IP 直连，并固定 Host 头，杜绝 DNS 重绑定。
+
+    证书/SNI 仍按原域名校验（server_hostname=host），因此不会因改用 IP 而
+    破坏 HTTPS 证书验证。重定向逐跳重新做完整 SSRF 校验，最多 5 跳。
+    返回 (conn, resp)，调用方负责 close。
+    """
+    if depth > 5:
+        raise ValueError("重定向次数过多")
+    u = urllib.parse.urlparse(url)
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    req_headers = {"Host": host, "User-Agent": "Mozilla/5.0 (FileBrowser)"}
+    last_err = ""
+    for ip in ips:
+        conn = None
+        resp = None
+        try:
+            conn_host = "[%s]" % ip if ":" in ip else ip  # IPv6 字面量需带方括号
+            if u.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    conn_host, port, timeout=timeout,
+                    context=ssl.create_default_context(), server_hostname=host)
+            else:
+                conn = http.client.HTTPConnection(conn_host, port, timeout=timeout)
+            conn.request("GET", path, headers=req_headers)
+            resp = conn.getresponse()
+            break
+        except Exception as e:
+            last_err = str(e)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if resp is None:
+        raise ValueError("连接目标失败：%s" % last_err)
+    if resp.status in (301, 302, 303, 307, 308):
+        loc = resp.getheader("Location", "")
+        try:
+            resp.close()
+            conn.close()
+        except Exception:
+            pass
+        if not loc:
+            raise ValueError("重定向响应缺少 Location")
+        next_url = urllib.parse.urljoin(url, loc)
+        n_url, n_host, n_port, _n_path, n_ips = _validate_remote_url(next_url)
+        return _pinned_open(n_url, n_host, n_port, n_ips, timeout, depth + 1)
+    if resp.status != 200:
+        code = resp.status
+        try:
+            resp.close()
+            conn.close()
+        except Exception:
+            pass
+        raise ValueError("目标返回 HTTP %d" % code)
+    return conn, resp
+
+
+def _name_from_url(url, path):
+    # 优先用 URL 路径末段作为文件名，清洗后由 safe_name 校验
+    base = os.path.basename(urllib.parse.unquote(path or ""))
+    base = re.sub(r"[\\/\x00-\x1f]", "_", base).strip()
+    if not base:
+        base = "download_" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    return safe_name(base)
+
+
+def _dl_worker(task_id, url, host, port, ips, dest_dir, filename, max_bytes, timeout):
+    tmp = os.path.join(dest_dir, filename + ".dlpart")
+    final = os.path.join(dest_dir, filename)
+    started = time.time()
+
+    def canceled():
+        with DL_LOCK:
+            return bool(DL_TASKS.get(task_id, {}).get("cancel_requested"))
+
+    def clean_tmp():
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+    try:
+        with DL_LOCK:
+            DL_TASKS[task_id].update(status="downloading", started=started, tmp=tmp)
+        conn, resp = _pinned_open(url, host, port, ips, timeout)
+        try:
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/html" in ctype:
+                raise ValueError("目标返回的是网页而非文件，已拒绝")
+            total = 0
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (ValueError, TypeError):
+                total = 0
+            if total > max_bytes:
+                raise ValueError("文件超过 %d MB 上限" % (max_bytes // 1048576))
+            with DL_LOCK:
+                DL_TASKS[task_id]["total"] = total
+            done = 0
+            last_report = 0.0
+            last_done = 0
+            with open(tmp, "wb") as fp:
+                while True:
+                    if canceled():
+                        raise InterruptedError("__canceled__")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+                    done += len(chunk)
+                    if done > max_bytes:
+                        raise ValueError("文件超过 %d MB 上限，已中止" % (max_bytes // 1048576))
+                    now = time.time()
+                    if now - last_report >= 0.4:
+                        # 相邻采样窗口的实时速度 + 已持续秒数
+                        dt = now - last_report
+                        speed = (done - last_done) / dt if dt > 0 else 0.0
+                        with DL_LOCK:
+                            DL_TASKS[task_id].update(
+                                downloaded=done,
+                                speed=round(speed, 1),
+                                elapsed=max(0, int(now - started)),
+                            )
+                        last_report = now
+                        last_done = done
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if canceled():
+            raise InterruptedError("__canceled__")
+        finished = time.time()
+        if os.path.exists(final):
+            raise ValueError("同名文件已存在")
+        os.replace(tmp, final)
+        with DL_LOCK:
+            DL_TASKS[task_id].update(status="done", downloaded=done,
+                                     name=filename, size=done,
+                                     elapsed=max(0, int(finished - started)),
+                                     path=os.path.relpath(final, ROOT).replace(os.sep, "/"))
+    except InterruptedError as e:
+        # 用户取消：删除 .dlpart 缓存并从任务表移除，队列不再显示该任务
+        clean_tmp()
+        with DL_LOCK:
+            DL_TASKS.pop(task_id, None)
+    except Exception as e:
+        clean_tmp()
+        with DL_LOCK:
+            DL_TASKS[task_id].update(status="error", error=str(e),
+                                     elapsed=max(0, int(time.time() - started)),
+                                     tmp="")
+
+
+@app.route("/api/remote_download", methods=["POST"])
+@require_auth
+def api_remote_download():
+    body = request.get_json(silent=True) or {}
+    url = (body.get("url") or "").strip()
+    rel = body.get("path", "")
+    try:
+        safe_url, host, port, url_path, ips = _validate_remote_url(url)
+        # H2：目标目录必须已存在，并拒绝应用源码/隐藏目录
+        d = upload_dir(rel)
+        if not os.path.isdir(d):
+            return err("目标目录不存在")
+        custom = (body.get("name") or "").strip()
+        filename = safe_name(custom) if custom else _name_from_url(safe_url, url_path)
+    except ValueError as e:
+        return err(e)
+    task_id = uuid.uuid4().hex
+    with DL_LOCK:
+        DL_TASKS[task_id] = {
+            "status": "pending", "total": 0, "downloaded": 0,
+            "speed": 0.0, "elapsed": 0, "started": 0,
+            "name": filename, "size": 0, "path": "", "error": "",
+            "url": url, "tmp": "", "cancel_requested": False,
+            "created": time.time(),
+        }
+    # 任务启动时取当前配置快照，保证本次下载全程使用同一组参数
+    cfg = _remote_cfg_snapshot()
+    max_bytes = cfg["max_mb"] * 1048576
+    timeout = cfg["timeout"]
+    th = threading.Thread(target=_dl_worker,
+                          args=(task_id, safe_url, host, port, ips, d, filename,
+                                max_bytes, timeout), daemon=True)
+    th.start()
+    return ok(id=task_id, name=filename)
+
+
+@app.route("/api/remote_config", methods=["GET", "POST"])
+@require_auth
+def api_remote_config():
+    """读取/修改远程下载参数（需登录）。修改后立即对新任务生效并持久化。"""
+    if request.method == "GET":
+        cfg = _remote_cfg_snapshot()
+        return ok(max_mb=cfg["max_mb"], timeout=cfg["timeout"], limits=REMOTE_LIMITS)
+    body = request.get_json(silent=True) or {}
+    try:
+        mb = int(body.get("max_mb", 0))
+        to = int(body.get("timeout", 0))
+    except (ValueError, TypeError):
+        return err("参数必须是整数")
+    try:
+        new = _save_remote_config(mb, to)
+    except ValueError as e:
+        return err(e)
+    return ok(max_mb=new["max_mb"], timeout=new["timeout"])
+
+
+@app.route("/api/remote_download_status")
+@require_auth
+def api_remote_download_status():
+    task_id = request.args.get("id", "")
+    with DL_LOCK:
+        info = DL_TASKS.get(task_id)
+        if not info:
+            return err("任务不存在")
+        d = dict(info)
+    d.pop("tmp", None)
+    d.pop("cancel_requested", None)
+    return ok(**d)
+
+
+def _dl_public(info, task_id):
+    """对外暴露的任务快照，剔除内部字段。"""
+    d = dict(info)
+    d["id"] = task_id
+    d.pop("tmp", None)
+    d.pop("cancel_requested", None)
+    return d
+
+
+@app.route("/api/remote_list")
+@require_auth
+def api_remote_list():
+    """列出远程下载任务（进行中+历史），供页面刷新/断网重连后恢复队列。
+
+    已取消的任务不再对外返回：worker 完成取消后已将其从任务表移除；
+    这里额外过滤 status=canceled 作为兜底，确保刷新/重连后不再显示。
+    """
+    with DL_LOCK:
+        items = [_dl_public(info, tid) for tid, info in DL_TASKS.items()
+                 if info.get("status") != "canceled"]
+    items.sort(key=lambda x: x.get("created", 0), reverse=True)
+    return ok(tasks=items)
+
+
+@app.route("/api/remote_cancel", methods=["POST"])
+@require_auth
+def api_remote_cancel():
+    """取消下载任务：置取消标志、删掉 .dlpart 缓存并标记 canceled。"""
+    task_id = request.args.get("id", "") or (request.get_json(silent=True) or {}).get("id", "")
+    with DL_LOCK:
+        info = DL_TASKS.get(task_id)
+        if not info:
+            return err("任务不存在")
+        if info["status"] in ("done", "error", "canceled"):
+            return ok(status=info["status"], note="任务已结束，无需取消")
+        info["cancel_requested"] = True
+        info["status"] = "canceled"
+        info["speed"] = 0.0
+        info["error"] = ""
+        tmp = info.get("tmp", "")
+    if tmp:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    return ok(status="canceled")
+
+
+# ---------- 前端页面：服务端按会话决定返回哪个页面 ----------
+@app.route("/")
+def index():
+    if auth.valid_session(request):
+        return nocache(send_file(os.path.join(TPL, "index.html")))
+    return nocache(send_file(os.path.join(TPL, "login.html")))
+
+
+@app.errorhandler(404)
+def _404(e):
+    # 不泄露任何服务端信息
+    return jsonify({"ok": False, "error": "not found"}), 404
+
+
+@app.errorhandler(500)
+def _500(e):
+    return jsonify({"ok": False, "error": "server error"}), 500
+
+
+if __name__ == "__main__":
+    print("文件浏览器已启动: http://0.0.0.0:%d  (ROOT=%s)" % (PORT, ROOT), flush=True)
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
