@@ -50,7 +50,7 @@ chmod +x filebrowser
 
 以下整段可直接复制执行。
 
-**① 一键安装 + 后台启动 + 开机自启**（把下载链接换成你的 release 地址）
+**① 一键安装 + 后台启动 + 开机自启**
 
 ```bash
 curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && chmod +x filebrowser && ./filebrowser enable-autostart
