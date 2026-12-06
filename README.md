@@ -30,23 +30,7 @@
 | 最低要求 | glibc ≥ 2.17；内存建议 ≥ 512 MB，磁盘约 120 MB（首次解压缓存） |
 
 ---
-
 ## 快速开始
-
-```bash
-chmod +x filebrowser
-
-./filebrowser                 # 后台常驻启动，默认端口 61234
-./filebrowser status          # 查看状态、密码路径、日志位置
-```
-
-浏览器打开 `http://<服务器IP>:61234/`，用密码登录。初始密码见 `status` 输出，或用 `./filebrowser reset-password` 自行重置。
-
-首次启动会解压内置运行环境（约 100~120 MB，仅一次），之后秒级启动。
-
----
-
-## 常用一键启动命令
 
 以下整段可直接复制执行。
 
@@ -55,6 +39,11 @@ chmod +x filebrowser
 ```bash
 curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && chmod +x filebrowser && ./filebrowser enable-autostart
 ```
+浏览器打开 `http://<服务器IP>:61234/`，用密码登录。初始密码见 `status` 输出，或用 `./filebrowser reset-password` 自行重置。
+```bash
+./filebrowser status          # 查看状态、密码路径、日志位置
+```
+首次启动会解压内置运行环境（约 100~120 MB，仅一次），之后秒级启动。
 
 **② 一键指定端口、数据目录与密码**
 
