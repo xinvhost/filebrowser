@@ -121,25 +121,11 @@ nginx 已编译 SSL / HTTP2 模块，提供证书即自动开启 HTTPS 站点（
 
 ## 卸载与删除
 
-卸载分三步：**停止服务 → 取消开机自启 → 删除文件**。按顺序执行即可彻底清除。
+**停止服务 → 取消开机自启 → 删除文件 → 删除缓存、配置、日志、认证数据**
 
 ```bash
-# 1. 停止服务（若正在运行）
-./filebrowser stop
-
-# 2. 取消开机自启（清理 systemd / cron / rc.local 三种注册）
-./filebrowser disable-autostart
-
-# 3. 删除程序本体
-rm -f /path/to/filebrowser
+./filebrowser stop && ./filebrowser disable-autostart && rm -f /path/to/filebrowser && rm -rf ~/.filebrowser_portable
 ```
-
-以上只删程序与自启。运行环境缓存、配置、日志、认证数据在 `~/.filebrowser_portable/`，需单独删除：
-
-```bash
-rm -rf ~/.filebrowser_portable
-```
-
 > 若改过缓存目录（环境变量 `FB_CACHE_DIR`），删的是对应目录，例如 `rm -rf "$FB_CACHE_DIR"`。
 
 **数据目录默认 `~/filebrowser_share`，里面是你上传的文件，卸载不会自动删除。** 确认不再需要后手动删除：
@@ -148,12 +134,10 @@ rm -rf ~/.filebrowser_portable
 rm -rf ~/filebrowser_share
 ```
 
-一键彻底清除（程序 + 缓存 + 默认数据目录，**数据不可恢复，请确认后执行**）：
+一键彻底清除所有（程序 + 缓存 + 默认数据目录，**数据不可恢复，请确认后执行**）：
 
 ```bash
-./filebrowser stop && ./filebrowser disable-autostart && \
-rm -f /path/to/filebrowser && \
-rm -rf ~/.filebrowser_portable ~/filebrowser_share
+./filebrowser stop && ./filebrowser disable-autostart && rm -f /path/to/filebrowser && rm -rf ~/.filebrowser_portable ~/filebrowser_share
 ```
 
 > 若曾通过 `set-root` 改成其他数据目录，需把上面最后一行的 `~/filebrowser_share` 换成实际路径（可用 `./filebrowser config` 查看 `CFG_ROOT`）。若曾通过 `set-ssl` 指定过证书，证书在 `~/.filebrowser_portable/` 之外，按需单独删除。
