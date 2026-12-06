@@ -1,181 +1,169 @@
-# 文件浏览器 · Linux 便携单文件版（nginx 高并发 + HTTPS）
+# filebrowser — 便携单文件文件浏览器（nginx 高并发 + HTTPS）
 
-## 一、这是什么
+一个**自包含可执行文件**：内置 nginx、Python 3.12 运行时、Flask 及全部依赖，目标机器无需安装任何软件，赋予执行权限即可运行。
 
-`filebrowser` 是一个**自包含可执行的单文件**，内置：
+它把「文件浏览 / 上传 / 下载 / 重命名 / 移动 / 远程下载」与「密码登录保护、免密直链分享、机器状态监控」整合在一个文件里；文件直链由 nginx 零拷贝发送（`sendfile` + 原生 Range），并发能力接近纯静态服务器。
 
-- **nginx**（静态编译版，x86_64；ARM64 版为 Alpine 静态依赖包 + musl loader）——负责静态文件零拷贝发送与 HTTPS
-- **Python 3.12 运行时** + Flask 及全部依赖 + CA 证书
-- 文件浏览器全部后端代码与前端页面
+---
 
-目标机器**无需安装任何软件**（Python / nginx / 依赖库全部内置），赋予执行权限即可启动。
+## 功能特性
 
-### 本次相比上一版的核心变化（v2.0.3 批量移动）
-
-| 变化 | 说明 |
+| 分类 | 说明 |
 |------|------|
-| **批量移动文件/文件夹** | 文件列表每行新增勾选框，支持多选（含“全选”）；点“📦 移动到…”选择或输入目标目录，即可把选中的多个文件/文件夹一次性移动到其他目录 |
+| 文件浏览 | 面包屑导航、目录/文件列表（大小、时间）、磁盘空间显示 |
+| 上传 | 批量上传（多文件并发）、按原目录结构上传文件夹、大文件分片（8 MB/片）与断点续传 |
+| 下载与直链 | 免密直链 `/目录/文件`（支持 `sharecode` 访问码、`dl=1` 强制下载、Range 断点续传） |
+| 文件操作 | 新建目录、删除、重命名、**批量移动文件/文件夹到目标目录** |
+| 远程下载 | 由服务端按 URL 拉取到指定目录，含 SSRF 防护、大小/超时设置、进度/速度显示、取消任务、刷新恢复队列 |
+| 登录保护 | 管理页与接口需密码；未登录只返回极简登录页；连续输错 4 次锁定来源 IP 24 小时；登录后可在页面内改密 |
+| 机器状态 | CPU、内存、硬盘、负载、进程数、开机时间、本程序指标、网络流量（网络每秒刷新，其余每 3 秒） |
+| 服务化 | 后台常驻、崩溃看门狗、配置持久化、开机自启、HTTPS（自带证书） |
 
-> 上一版 v2.0.2 的核心变化（静态直连 URL 由 nginx 直接发送）继续保留，详见下文。
+---
 
-### 上一版核心变化（v2.0.2 静态直连）
-
-| 变化 | 说明 |
-|------|------|
-| **静态直链 URL** | 文件链接从 `/api/file?path=...` 改为**直接路径**：`/123.mp4`、`/目录/文件`（逐段 URL 编码，自动附 `sharecode`）。单文件版由 nginx 直接 `sendfile` 发送，**完全不经过 Python**；平台版由后端通配路由校验后发送 |
-| **nginx 反向代理 + 静态直连** | nginx 的 `location /` 先查真实文件，命中即直接发送、不经过任何程序；首页/API 未命中才回退 Flask。`sendfile` 零拷贝 + Range 原生支持，并发能力接近纯静态服务器 |
-| **完全隔离目录** | 默认只暴露 `$HOME/filebrowser_share` 一个目录；应用源码、认证数据、nginx 配置都在缓存目录内，Web 无法访问 |
-| **HTTPS 模块** | nginx 编译带 `http_ssl_module` + `http_v2_module`；提供证书即可启用 HTTPS |
-| **`-p` 端口参数** | 可用 `-p 9000` 指定端口，不指定默认 **61234** |
-| **文件名** | 改为英文 `filebrowser` |
-| **安全审计修复** | 修复 H1/H2/H3（源码可被删除/写入导致代码执行）、M1（HTML/SVG 同源脚本）、M2（DNS 重绑定）、L1/L2（同名覆盖/分片校验）、N1（ROOT 误配暴露源码）；v2.0.3 新增移动功能并重新审计，审计简报单独提供 |
-
-> 版本升级到 **2.0.3**：已运行过旧版的机器再次执行新文件会自动重新解压缓存，使改动生效，无需手动清理。旧的 `/api/file?path=...` 链接仍然兼容可用。移动功能重新审计通过，简报已在交付时单独提供。
-
-## 二、架构原理
-
-```
-访客浏览器
-   │  http://IP:61234/            （管理页面 / API / 文件直链，统一入口）
-   ▼
-nginx（内置，对外监听 61234）
-   ├─ /__xaccel__/*  → internal，禁止外部直接访问；只接受后端内部跳转
-   ├─ /api/file?path=... 等 → 反向代理到 Flask 内部端口
-   │        │
-   │        └─ Flask 校验路径合法后，返回 X-Accel-Redirect: /__xaccel__/<文件>
-   │                    ↓ nginx 收到内部跳转，直接 sendfile 发送文件字节
-   └─ 其余 / → 反向代理到 Flask（管理页面与各 API）
-```
-
-关键点（v2.0.2）：文件直链 URL 为**直接路径** `/目录/文件`，nginx 的 `location /` 用 `root + try_files` 命中真实文件后直接发送，**字节不经过 Python、也不再经过任何程序校验**，并发能力接近纯静态服务器。仅当请求未命中文件（首页、API）时才回退到 Flask。旧的 `/api/file?path=...` 接口保留兼容。
-
-移动功能（v2.0.3）为管理接口 `/api/move`（需登录）与目录树 `/api/dirtree`（需登录），先在阶段一完成全部安全校验、再逐项移动，任何非法项都不会产生部分移动。
-
-平台版没有前置 nginx，因此同样的 `/目录/文件` URL 由后端通配路由经 `public_safe_path()` 完整校验后发送——因为平台版 `ROOT=/workspace` 含源码与隐藏目录，校验不可省略。两版前端生成的 URL 形式一致。
-
-## 三、支持的系统与架构
+## 支持平台
 
 | 项目 | 说明 |
 |------|------|
 | CPU 架构 | x86_64（AMD64）、aarch64（ARM64），自动识别 |
 | 系统 | CentOS 7+ / RHEL 7+、Ubuntu 14.04+、Debian 8+ 及更新版本 |
-| 最低要求 | glibc ≥ 2.17；内存建议 ≥ 512MB |
-| 架构实现 | x86_64 的 nginx 为静态链接；aarch64 的 nginx 用内置 musl loader + 依赖库启动，均不依赖目标机额外软件 |
+| 最低要求 | glibc ≥ 2.17；内存建议 ≥ 512 MB，磁盘约 120 MB（首次解压缓存） |
 
-## 四、快速开始
+---
+
+## 快速开始
 
 ```bash
-# 1. 赋执行权限
 chmod +x filebrowser
 
-# 2. 直接运行（默认端口 61234，根目录 $HOME/filebrowser_share）
-./filebrowser
-
-# 3. 指定端口
-./filebrowser -p 9000
-
-# 4. 指定根目录
-ROOT=/data ./filebrowser -p 9000
+./filebrowser                 # 后台常驻启动，默认端口 61234
+./filebrowser status          # 查看状态、密码路径、日志位置
 ```
 
-首次启动会解压运行环境（约 100~120MB，仅一次），并生成管理密码：
+浏览器打开 `http://<服务器IP>:61234/`，用密码登录。初始密码见 `status` 输出，或用 `./filebrowser reset-password` 自行重置。
 
-```
-[filebrowser] HTTP 端口: 61234   根目录: /root/filebrowser_share
-[auth] 初始密码已生成: xxxxxxxx  (写入 .../auth/initial_password.txt)
-```
+首次启动会解压内置运行环境（约 100~120 MB，仅一次），之后秒级启动。
 
-浏览器打开 `http://<服务器IP>:61234/`，输入密码登录。
+---
 
-## 五、HTTPS（方案 A：自备证书）
+## 常用一键启动命令
 
-nginx 已编译带 SSL / HTTP2 模块。提供证书后**自动同时开启 HTTPS 站点**：
+以下整段可直接复制执行。
+
+**① 一键安装 + 后台启动 + 开机自启**（把下载链接换成你的 release 地址）
 
 ```bash
-FB_TLS_CERT=/path/cert.pem FB_TLS_KEY=/path/key.pem ./filebrowser
+curl -fL -o filebrowser https://github.com/<用户>/<仓库>/releases/latest/download/filebrowser && \
+chmod +x filebrowser && \
+./filebrowser enable-autostart && \
+./filebrowser && \
+./filebrowser status
 ```
 
-| 环境变量 | 说明 | 默认 |
-|----------|------|------|
-| `FB_TLS_CERT` | HTTPS 证书 PEM 路径 | 无（不开 HTTPS） |
-| `FB_TLS_KEY` | HTTPS 私钥 PEM 路径 | 无（不开 HTTPS） |
-| `FB_TLS_PORT` | HTTPS 监听端口 | `8443` |
-
-只有 `FB_TLS_CERT` 与 `FB_TLS_KEY` **同时存在且文件可读**时才启用 HTTPS；否则仅启用 HTTP。HTTP 与 HTTPS 行为一致，静态直链在两种协议下都走 nginx 零拷贝发送。
-
-> 证书可用 Let's Encrypt 等签发；自签证书也能工作但浏览器会提示不受信任。
-
-## 六、参数与环境变量
+**② 一键指定端口、数据目录与密码**
 
 ```bash
-./filebrowser --help       # 帮助
-./filebrowser --version    # 版本
-./filebrowser -p 9000      # 指定 HTTP 端口
+./filebrowser set-port 9000 && \
+./filebrowser set-root /data/share && \
+./filebrowser reset-password '你的密码' && \
+./filebrowser restart
 ```
 
-| 项 | 说明 | 默认值 |
-|----|------|--------|
-| `-p PORT` | 对外 HTTP 端口 | `61234` |
-| `ROOT` | 要浏览的根目录（完全隔离目录） | `$HOME/filebrowser_share` |
-| `FB_TLS_CERT` / `FB_TLS_KEY` | HTTPS 证书 / 私钥 | 无 |
-| `FB_TLS_PORT` | HTTPS 端口 | `8443` |
-| `AUTH_DATA_DIR` | 认证数据目录 | 缓存目录 `/auth` |
-| `FB_CACHE_DIR` | 运行环境解压缓存根目录 | `$HOME/.filebrowser_portable` |
+**③ 一键启用 HTTPS**（用你自己的证书与私钥，HTTPS 默认端口 61235）
 
-停止服务：前台按 `Ctrl+C`；后台运行的用 `kill <PID>`。
+```bash
+./filebrowser set-ssl /path/cert.pem /path/key.pem && \
+./filebrowser set-https-port 9443 && \
+./filebrowser restart
+```
 
-## 七、功能与安全
+**④ 一键停用**
 
-- **登录保护**：管理页面需密码；连续输错 4 次锁定来源 IP 24 小时；未登录只返回极简登录页。
-- **免密直链**：`/目录/文件?sharecode=...` 无需登录；单文件版由 nginx 直接零拷贝发送（不经 Python），平台版由后端校验后发送，均支持 Range。旧接口 `/api/file?path=...` 兼容保留，`dl=1` 强制下载可用。
-- **完全隔离**：Web 只能访问 `ROOT` 目录；nginx 的 `internal` location 禁止外部直接访问内部文件路径；点开头的隐藏文件/目录被 nginx 拒绝。启动时会拒绝把 `ROOT` 设为缓存目录或其子目录，也拒绝认证数据目录位于 `ROOT` 内。
-- **主动内容防护**：HTML/SVG/XML/JS 等直链一律强制下载为附件并附 `CSP: sandbox`，避免借用管理 Cookie 调用接口（视频/图片等正常内联，不影响播放）。
-- **上传完整性**：拒绝覆盖同名文件；分片合并严格校验总长度，防止截断或越界写入。
-- **批量移动**：勾选单个/多个文件或文件夹移动到其他目录。服务端两阶段处理：先全部校验（路径越界、受保护/隐藏目录、把目录移动到自身子目录、互为父子、同名覆盖、软链逃逸、200 项上限），全部通过后再逐项移动；自动去重；目标目录须已存在；移动后隐藏文件仍不可访问、主动内容仍强制附件下载。
-- **分享口令**：平台访问码仍由 URL 参数携带，前端登录后设置即可自动附加。
-- **其余功能**：批量/文件夹上传、远程下载（含 SSRF + 防 DNS 重绑定）、重命名、机器状态监控等全部保留。
+```bash
+./filebrowser disable-autostart && ./filebrowser stop
+```
 
-## 八、验证记录
+---
 
-| 验证项 | 结果 |
-|--------|------|
-| x86_64 默认端口 61234 启动 | 通过 |
-| `-p` 指定端口（61300/61500） | 通过 |
-| nginx 反向代理管理页面/API | 通过 |
-| X-Accel-Redirect 静态直链返回文件内容 | 通过 |
-| Range 请求（206 部分内容） | 通过 |
-| `dl=1` 下载响应头 | 通过 |
-| sharecode 参数附加 | 通过 |
-| 直接访问 `/__xaccel__/` 内部路径 | 被拒绝（404） |
-| HTTPS（自签证书）站点与静态直链 | 通过 |
-| aarch64 nginx（musl loader 启动 + SSL/v2 模块） | qemu 验证通过 |
-| aarch64 Python + Flask | qemu 验证通过 |
-| 平台版全量回归 20 项 | 全部通过 |
-| M2 直连 IP + 固定 Host 端到端 | 通过 |
-| HTML 直链强制附件 + CSP sandbox（经 Nginx） | 通过 |
-| 静态直链 `/123.mp4` 直接返回文件内容（不经 Python） | 通过 |
-| 嵌套中文路径 / Range 206 / dl=1 强制下载 | 通过 |
-| 隐藏文件 403 / 未登录首页隔离 / API 401 / 旧接口兼容 | 通过 |
-| v2.0.2 单文件端到端全项 | 通过 |
-| v2.0.3 移动功能安全审计与回归 37 项 | 全部通过 |
-| 重复源去重 / 同名覆盖拒绝 / 软链逃逸拒绝 | 通过 |
-| 移动后 HTML 仍附件+CSP、目录内隐藏文件仍 404 | 通过 |
-| v2.0.3 单文件端到端（登录/dirtree/移动/防护） | 通过 |
+## 管理命令
 
-## 九、限制
+所有配置持久化到 `~/.filebrowser_portable/config.sh`，改配置时若服务正在运行会自动重启生效。
 
-1. 单个文件 ≠ 原生编译二进制：采用"自解压启动器 + 双架构内置运行时"，效果等价（一文件、零依赖、跨架构跨发行版）。
-2. 首次启动需解压、占约 100~120MB 磁盘，缓存目录须可写。
-3. 仅支持 x86_64 / aarch64，不支持 32 位或 ARMv7。
-4. 内置 Flask 开发服务器适合内网/个人使用；对外高并发场景建议前置更完整的网关策略。
-5. HTTPS 需自备证书；不提供则仅 HTTP。
-6. 线上平台版的自启动绑定发布时的源码目录路径（当前为 `/workspace/filebrowser_src`），**不要随意改名或移动该目录**，否则服务会因找不到目录而 502；如确需改动，改动后须重新发布一次。单文件版不受此限制。
+| 命令 | 说明 |
+|------|------|
+| `./filebrowser` / `start` | 后台启动（默认行为，脱离终端常驻） |
+| `stop` | 停止服务并回收全部子进程 |
+| `restart` | 重启服务 |
+| `status` | 查看状态（PID / 端口 / 根目录 / 日志 / 自启状态） |
+| `config` | 查看当前保存的全部配置 |
+| `set-port <端口>` | 修改 HTTP 端口（默认 61234） |
+| `set-https-port <端口>` | 修改 HTTPS 端口（默认 61235） |
+| `set-root <目录>` | 修改数据根目录（默认 `$HOME/filebrowser_share`） |
+| `set-ssl <证书.pem> <私钥.pem>` | 指定 HTTPS 证书与私钥；`none` 关闭 HTTPS |
+| `reset-password [新密码]` | 重置管理密码（不给参数则随机生成），旧会话立即失效 |
+| `enable-autostart` | 注册开机自启（systemd → cron @reboot → rc.local 三级回退） |
+| `disable-autostart` | 取消开机自启 |
+| `-p <端口>` | 兼容旧用法：等价 `set-port` 后启动 |
+| `--help` / `--version` | 帮助 / 版本 |
 
-## 十、校验
+> 开机自启指向当前可执行文件的**绝对路径**，请勿移动或删除该文件。日志位于 `~/.filebrowser_portable/service.log`。
 
-| 文件 | 大小 | MD5 |
-|------|------|-----|
-| `filebrowser`（v2.0.3） | 约 77 MB（80,323,151 字节） | `c78b558bca264380dc3908640e07fe81` |
-| `filebrowser_source.zip` | 约 49 KB（50,254 字节） | `845751088661413eb6148b6625de86c7` |
+---
 
-下载后可用 `md5sum <文件名>` 校验完整性。
+## HTTPS
+
+nginx 已编译 SSL / HTTP2 模块，提供证书即自动开启 HTTPS 站点（默认 61235），静态直链在 HTTP 与 HTTPS 下都走零拷贝发送。证书路径与 HTTPS 端口均持久化，重启后自动恢复。
+
+```bash
+./filebrowser set-ssl /path/cert.pem /path/key.pem   # 开启（运行中自动重启）
+./filebrowser set-ssl none                           # 关闭，仅保留 HTTP
+./filebrowser set-https-port 9443                    # 修改 HTTPS 端口
+```
+
+只有证书与私钥同时存在且可读时才启用 HTTPS。自签证书可工作，但浏览器会提示不受信任。
+
+---
+
+## 安全说明
+
+- **完全隔离**：Web 只能访问数据根目录；源码、认证数据与 nginx 配置位于缓存目录内，Web 无法触达；点开头的隐藏文件/目录被拒绝访问。
+- **登录隔离**：未登录仅下发极简登录页，不泄露任何应用代码或接口。
+- **免密直链**：直链本身无需登录；HTML/SVG/XML/JS 等主动内容强制以附件下载并附 `CSP: sandbox`，避免脚本被滥用。
+- **路径与传输校验**：拒绝路径穿越、同名覆盖、软链逃逸；远程下载含 SSRF 与 DNS 重绑定防护。
+- **访问码（sharecode）**：登录后可在页面内设置，之后本页打开的所有链接自动附带该参数，无需手动改 URL。
+
+---
+
+## 从源码运行
+
+```bash
+cd filebrowser           # 源码目录
+python3 -m venv .venv && . .venv/bin/activate
+pip install flask
+python3 server.py
+```
+
+默认监听 `0.0.0.0:8080`，浏览根目录为当前工作目录。平台版部署时由网关注入 `sharecode` 访问口令。
+
+---
+
+## 目录结构
+
+```
+filebrowser/
+├── server.py            # Flask 后端：API、页面分流、安全响应头
+├── auth.py              # 认证：PBKDF2 哈希、会话、IP 锁定
+├── templates/
+│   ├── login.html       # 未登录时的极简登录页
+│   └── index.html       # 登录后的完整应用页
+└── README.md
+```
+
+---
+
+## 注意事项
+
+1. 单个文件采用「自解压启动器 + 双架构内置运行时」实现，效果等价于一文件、零依赖、跨发行版；首次启动会解压约 100~120 MB 到缓存目录。
+2. 仅支持 x86_64 / aarch64，不支持 32 位或 ARMv7。
+3. 内置 Flask 开发服务器适合内网与个人使用；对外高并发场景建议前置网关策略。
+4. HTTPS 需自备证书；不提供则仅 HTTP。
