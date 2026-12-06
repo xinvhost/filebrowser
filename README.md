@@ -53,11 +53,7 @@ chmod +x filebrowser
 **① 一键安装 + 后台启动 + 开机自启**（把下载链接换成你的 release 地址）
 
 ```bash
-curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && \
-chmod +x filebrowser && \
-./filebrowser enable-autostart && \
-./filebrowser && \
-./filebrowser status
+curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && chmod +x filebrowser && ./filebrowser enable-autostart
 ```
 
 **② 一键指定端口、数据目录与密码**
