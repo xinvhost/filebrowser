@@ -37,7 +37,7 @@
 **① 一键安装 + 后台启动 + 开机自启**
 
 ```bash
-curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && chmod +x filebrowser && ./filebrowser enable-autostart
+curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/download/filebrowser && chmod +x filebrowser && ./filebrowser enable-autostart && ./filebrowser start
 ```
 浏览器打开 `http://<服务器IP>:61234/`，用密码登录。初始密码见 `status` 输出，或用 `./filebrowser reset-password` 自行重置。
 ```bash
@@ -76,7 +76,7 @@ curl -fL -o filebrowser https://github.com/xinvhost/filebrowser/releases/latest/
 
 | 命令 | 说明 |
 |------|------|
-| `./filebrowser` / `start` | 后台启动（默认行为，脱离终端常驻） |
+| `./filebrowser start` | 后台启动（默认行为，脱离终端常驻） |
 | `stop` | 停止服务并回收全部子进程 |
 | `restart` | 重启服务 |
 | `status` | 查看状态（PID / 端口 / 根目录 / 日志 / 自启状态） |
