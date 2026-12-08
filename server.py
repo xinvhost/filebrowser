@@ -998,6 +998,29 @@ def _validate_remote_url(raw):
     return u.geturl(), host, port, u.path, sorted(ips)
 
 
+class _SNIHTTPSConnection(http.client.HTTPSConnection):
+    """连接目标为 IP，但 TLS 握手用原域名做 SNI 与证书校验。
+
+    标准 HTTPSConnection 没有 server_hostname 构造参数（它是 wrap_socket 的参数），
+    直接传会报 TypeError。这里连接 IP、覆盖 connect()，在 wrap_socket 时把
+    server_hostname 设为原域名，兼顾防 DNS 重绑定与证书校验。
+    """
+    def __init__(self, addr, port, sni_host, timeout, context):
+        super().__init__(addr, port, timeout=timeout, context=context)
+        self._sni_host = sni_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout,
+                                        self.source_address)
+        if getattr(self, "_tunnel_host", None):
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self._sni_host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
 def _pinned_open(url, host, port, ips, timeout, depth=0):
     """用校验阶段解析出的公网 IP 直连，并固定 Host 头，杜绝 DNS 重绑定。
 
@@ -1019,9 +1042,9 @@ def _pinned_open(url, host, port, ips, timeout, depth=0):
         try:
             conn_host = "[%s]" % ip if ":" in ip else ip  # IPv6 字面量需带方括号
             if u.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    conn_host, port, timeout=timeout,
-                    context=ssl.create_default_context(), server_hostname=host)
+                conn = _SNIHTTPSConnection(
+                    conn_host, port, sni_host=host, timeout=timeout,
+                    context=ssl.create_default_context())
             else:
                 conn = http.client.HTTPConnection(conn_host, port, timeout=timeout)
             conn.request("GET", path, headers=req_headers)
