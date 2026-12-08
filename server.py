@@ -998,6 +998,19 @@ def _validate_remote_url(raw):
     return u.geturl(), host, port, u.path, sorted(ips)
 
 
+def _insecure_ssl_context():
+    """远程下载专用 TLS 上下文：忽略目标证书有效性（含自签/过期/域名不符）。
+
+    权衡说明：这放弃了对目标站点的 TLS 身份认证，仅用于用户主动指定 URL 的下载场景。
+    防 DNS 重绑定仍由「校验阶段解析公网 IP + 直连 + 固定 Host」保证；SNI 仍发送原域名。
+    check_hostname 必须先在 verify_mode=CERT_NONE 之前关闭，否则 Python 会抛 ValueError。
+    """
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 class _SNIHTTPSConnection(http.client.HTTPSConnection):
     """连接目标为 IP，但 TLS 握手用原域名做 SNI 与证书校验。
 
@@ -1044,7 +1057,7 @@ def _pinned_open(url, host, port, ips, timeout, depth=0):
             if u.scheme == "https":
                 conn = _SNIHTTPSConnection(
                     conn_host, port, sni_host=host, timeout=timeout,
-                    context=ssl.create_default_context())
+                    context=_insecure_ssl_context())
             else:
                 conn = http.client.HTTPConnection(conn_host, port, timeout=timeout)
             conn.request("GET", path, headers=req_headers)
