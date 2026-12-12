@@ -190,14 +190,14 @@
     <div class="move-box" id="moveBox">
       <div class="cfg-title">📦 选择目标目录（目标需已存在；同名项会被拒绝，不会覆盖）</div>
       <div class="move-row">
-        <input type="text" id="mvDest" placeholder="目标目录（相对 /workspace，留空为根目录）">
+        <input type="text" id="mvDest" placeholder="目标目录（相对根目录，留空表示根目录）">
         <button class="btn btn-blue btn-sm" id="btnMoveConfirm">确认移动</button>
         <button class="btn btn-gray btn-sm" id="btnMoveCancel">取消</button>
       </div>
       <div class="move-dirlist" id="mvDirList"><div class="sys-empty">目录加载中…</div></div>
       <div class="move-status" id="mvStatus"></div>
     </div>
-    <div class="note">可浏览范围：沙箱工作区 <b>/workspace</b>（含所有子目录）。<b>点击文件名即可打开其直连路径</b>，点文件夹名进入目录。勾选文件或文件夹后可<b>批量移动到其他目录</b>。上传与删除直接作用于服务器文件，刷新后依然生效。</div>
+    <div class="note">可浏览范围：服务端设定的根目录（含所有子目录）。<b>点击文件名即可打开其直连路径</b>，点文件夹名进入目录。勾选文件或文件夹后可<b>批量移动到其他目录</b>。上传与删除直接作用于服务器文件，刷新后依然生效。</div>
   </div>
 
   <!-- 远程下载 -->
@@ -209,7 +209,7 @@
       <button class="btn btn-blue btn-sm" id="btnRemote">开始下载</button>
     </div>
     <div class="remote-row">
-      <input type="text" id="rdPath" placeholder="目标目录（相对 /workspace，留空为根目录）">
+      <input type="text" id="rdPath" placeholder="目标目录（相对根目录，留空表示根目录）">
       <input type="text" id="rdName" placeholder="保存文件名（自动获取，可手动修改）">
     </div>
     <div class="dl-status" id="rdStatus"></div>
@@ -241,8 +241,8 @@
     <h2>🔑 修改管理密码</h2>
     <div class="chpwd-form">
       <input type="password" id="chOld" placeholder="原密码">
-      <input type="password" id="chNew" placeholder="新密码（至少 4 位）">
-      <input type="password" id="chNew2" placeholder="确认新密码">
+      <input type="password" id="chNew" maxlength="64" placeholder="新密码（至少 4 位）">
+      <input type="password" id="chNew2" maxlength="64" placeholder="确认新密码">
       <button class="btn btn-blue btn-sm" id="btnChpwd">修改密码</button>
     </div>
     <div class="note">修改后立即生效，且会让其他已登录设备退出登录。</div>
@@ -355,6 +355,7 @@ document.getElementById('btnChpwd').onclick = function(){
   var n2 = document.getElementById('chNew2').value;
   if (!o){ toast('请输入原密码'); return; }
   if (!n || n.length < 4){ toast('新密码至少 4 位'); return; }
+  if (n.length > 64){ toast('新密码最多 64 位'); return; }
   if (n !== n2){ toast('两次输入的新密码不一致'); return; }
   fetch(api('/api/auth/change_password'), {
     method:'POST', headers:{'Content-Type':'application/json'},
@@ -460,13 +461,13 @@ function loadMoveDirs(){
 }
 function renderCrumb(path){
   var c = document.getElementById('crumb');
-  if (!path){ c.innerHTML = '<a data-p="">🏠 /workspace</a>'; return; }
+  if (!path){ c.innerHTML = '<a data-p="">🏠 根目录</a>'; return; }
   var parts = path.split('/');
-  var html = '<a data-p="">🏠 /workspace</a>';
+  var html = '<a data-p="">🏠 根目录</a>';
   var acc = '';
   parts.forEach(function(p){
     acc = acc ? acc + '/' + p : p;
-    html += ' / <a data-p="' + acc + '">' + p + '</a>';
+    html += ' / <a data-p="' + escapeHtml(acc) + '">' + escapeHtml(p) + '</a>';
   });
   c.innerHTML = html;
   c.querySelectorAll('a').forEach(function(a){
@@ -480,8 +481,8 @@ function renderList(items){
     var dir = it.type === 'dir';
     var ico = dir ? '📁' : (isMedia(it.name) ? '🎵' : '📄');
     var nameHtml = dir
-      ? '<span class="fname dir" data-dir="' + encodeURIComponent(it.path) + '">' + it.name + '</span>'
-      : '<span class="fname"><a href="' + fileUrl(it.path, false) + '" target="_blank" title="打开直连路径">' + it.name + '</a></span>';
+      ? '<span class="fname dir" data-dir="' + encodeURIComponent(it.path) + '">' + escapeHtml(it.name) + '</span>'
+      : '<span class="fname"><a href="' + fileUrl(it.path, false) + '" target="_blank" title="打开直连路径">' + escapeHtml(it.name) + '</a></span>';
     var meta = dir ? '目录' : it.mtime;
     var sizeHtml = dir ? '' : '<span class="fsize">' + fmtSize(it.size) + '</span>';
     var acts = '<button class="btn btn-gray btn-sm" data-rename="' + encodeURIComponent(it.path) + '" title="重命名">✎ 重命名</button>' +
